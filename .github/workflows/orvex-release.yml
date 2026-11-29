@@ -318,6 +318,7 @@ jobs:
         # reproducible release build.
         rcodesign_config="$RUNNER_TEMP/rcodesign-config"
         mkdir -p "$rcodesign_config"
+        : > "$rcodesign_config/empty.toml"
         # Only the SDK's library and framework stubs are used; zig supplies
         # the macOS libc headers (mixing in the SDK's headers breaks clang).
         sdkflags="-L$MACOS_SDK/usr/lib -F$MACOS_SDK/System/Library/Frameworks"
@@ -335,10 +336,10 @@ jobs:
             echo "ERROR: bd-darwin-$arch has unexpected ICU runtime dependency" >&2
             exit 1
           fi
-          XDG_CONFIG_HOME="$rcodesign_config" HOME="$RUNNER_TEMP" \
-            "$RCODESIGN" sign "bd-darwin-$arch"
-          XDG_CONFIG_HOME="$rcodesign_config" HOME="$RUNNER_TEMP" \
-            "$RCODESIGN" print-signature-info "bd-darwin-$arch" \
+          "$RCODESIGN" --config-file "$rcodesign_config/empty.toml" \
+            sign "bd-darwin-$arch"
+          "$RCODESIGN" --config-file "$rcodesign_config/empty.toml" \
+            print-signature-info "bd-darwin-$arch" \
             | grep -q macho_signature_start_offset
         done
 
