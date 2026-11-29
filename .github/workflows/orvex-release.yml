@@ -211,14 +211,25 @@ jobs:
 
   macos:
     name: Build and publish macOS
-    # The fork's GoReleaser config intentionally excludes Darwin because
-    # embedded Dolt needs CGO; build both macOS architectures on a native
-    # macOS runner and append the archives to the release created above.
+    # The fork's GoReleaser config excludes Darwin because embedded Dolt needs
+    # CGO. GitHub-hosted macOS runners are not available to this org (jobs on
+    # macos-latest queued until cancelled), so both macOS architectures are
+    # cross-compiled on the fork's own Linux runners: zig cc as the C
+    # toolchain, linked against the macOS SDK's .tbd stubs (libresolv,
+    # CoreFoundation, Security), then ad-hoc signed with rcodesign, which
+    # arm64 macOS requires before it will run a binary. The archives are
+    # appended to the release the build job created.
     if: ${{ github.repository == 'orvexai/beads' }}
     needs: build
-    runs-on: macos-latest
+    runs-on: public-runners
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      ZIG_VERSION: 0.14.1
+      ZIG_SHA256: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+      MACOS_SDK_VERSION: "14.5"
+      MACOS_SDK_SHA256: 6e146275d19f027faa2e8354da5e0267513abf013b8f16ad65a231653a2b1c5d
+      RCODESIGN_VERSION: 0.29.0
+      RCODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
     steps:
     - name: Checkout the tag being released
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v6
@@ -231,69 +242,96 @@ jobs:
       with:
         go-version-file: 'go.mod'
 
+    - name: Ensure GitHub CLI is available
+        # GitHub-hosted images ship gh; these self-hosted ARC containers do not,
+        # which is what failed the publish step of the first green build. Checked
+        # here rather than at publish time so a broken release path costs a
+        # minute instead of a full cross-compile. Pinned by version + sha256,
+        # matching the DOLT_TEST_RUNTIME_SHA256 convention in migration-test.yml.
+      env:
+        GH_CLI_VERSION: '2.98.0'
+        GH_CLI_SHA256_amd64: '3b8ac6b30336802fc1a858d7c084e11cdf24ac1a761ca90b68022d7d729208de'
+        GH_CLI_SHA256_arm64: 'cf689084f3a3618f7eae4a2420d335d74626d65f5e594b9828d125d69f800d86'
+      run: |
+        set -euo pipefail
+        if command -v gh >/dev/null 2>&1; then
+          echo "gh already present: $(gh --version | head -1)"
+          exit 0
+        fi
+        arch="$(dpkg --print-architecture)"
+        case "$arch" in
+          amd64) want="$GH_CLI_SHA256_amd64" ;;
+          arm64) want="$GH_CLI_SHA256_arm64" ;;
+          *) echo "::error::no pinned gh build for architecture $arch"; exit 1 ;;
+        esac
+        tarball="gh_${GH_CLI_VERSION}_linux_${arch}.tar.gz"
+        tmp="$(mktemp -d)"
+        curl -fsSL --retry 3 --retry-delay 5 \
+          "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/${tarball}" \
+          -o "$tmp/$tarball"
+        echo "$want  $tmp/$tarball" | sha256sum -c -
+        tar -xzf "$tmp/$tarball" -C "$tmp"
+        # Installed under HOME so this needs no root, unlike the apt step.
+        mkdir -p "$HOME/.local/bin"
+        mv "$tmp/gh_${GH_CLI_VERSION}_linux_${arch}/bin/gh" "$HOME/.local/bin/gh"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/gh" --version | head -1
+
+    - name: Install zig, the macOS SDK stubs and rcodesign
+      timeout-minutes: 10
+      run: |
+        set -euo pipefail
+        if ! command -v xz >/dev/null 2>&1; then
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
+          $SUDO apt-get update && $SUDO apt-get install -y xz-utils
+        fi
+        tools="$RUNNER_TEMP/macos-cross"
+        mkdir -p "$tools"
+        cd "$tools"
+        fetch() { # url sha256 out
+          curl -sSfL --retry 5 --retry-all-errors -o "$3" "$1"
+          echo "$2  $3" | sha256sum -c -
+        }
+        fetch "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" "$ZIG_SHA256" zig.tar.xz
+        fetch "https://github.com/joseluisq/macosx-sdks/releases/download/${MACOS_SDK_VERSION}/MacOSX${MACOS_SDK_VERSION}.sdk.tar.xz" "$MACOS_SDK_SHA256" sdk.tar.xz
+        fetch "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F${RCODESIGN_VERSION}/apple-codesign-${RCODESIGN_VERSION}-x86_64-unknown-linux-musl.tar.gz" "$RCODESIGN_SHA256" rcodesign.tar.gz
+        tar -xJf zig.tar.xz
+        tar -xJf sdk.tar.xz
+        tar -xzf rcodesign.tar.gz
+        {
+          echo "ZIG=$tools/zig-x86_64-linux-${ZIG_VERSION}/zig"
+          echo "MACOS_SDK=$tools/MacOSX${MACOS_SDK_VERSION}.sdk"
+          echo "RCODESIGN=$tools/apple-codesign-${RCODESIGN_VERSION}-x86_64-unknown-linux-musl/rcodesign"
+        } >> "$GITHUB_ENV"
+
     - name: Extract version from tag
       id: version
       run: echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
-    - name: Build darwin/arm64
-      env:
-        CGO_ENABLED: "1"
-        GOARCH: arm64
-        GOOS: darwin
+    - name: Cross-compile and sign darwin/arm64 and darwin/amd64
       run: |
         set -euo pipefail
-        go build -tags "gms_pure_go netgo" \
-          -ldflags "-s -w -X main.Version=${{ steps.version.outputs.version }} -X main.Build=$(git rev-parse --short HEAD) -X main.Commit=$(git rev-parse HEAD) -X main.Branch=$(git branch --show-current)" \
-          -o bd-darwin-arm64 ./cmd/bd
-        ./scripts/verify-cgo.sh bd-darwin-arm64
-        if otool -L bd-darwin-arm64 | grep -qi icu; then
-          echo "ERROR: bd-darwin-arm64 has unexpected ICU runtime dependency" >&2
-          otool -L bd-darwin-arm64 >&2
-          exit 1
-        fi
-        codesign -s - -f bd-darwin-arm64
-
-    - name: Build darwin/amd64
-      env:
-        CGO_ENABLED: "1"
-        GOARCH: amd64
-        GOOS: darwin
-          # macos-latest is arm64; cross-compile CGO C code for x86_64.
-        CC: clang -arch x86_64
-        CXX: clang++ -arch x86_64
-      run: |
-        set -euo pipefail
-        go build -tags "gms_pure_go netgo" \
-          -ldflags "-s -w -X main.Version=${{ steps.version.outputs.version }} -X main.Build=$(git rev-parse --short HEAD) -X main.Commit=$(git rev-parse HEAD) -X main.Branch=$(git branch --show-current)" \
-          -o bd-darwin-amd64 ./cmd/bd
-        ./scripts/verify-cgo.sh bd-darwin-amd64
-        if otool -L bd-darwin-amd64 | grep -qi icu; then
-          echo "ERROR: bd-darwin-amd64 has unexpected ICU runtime dependency" >&2
-          otool -L bd-darwin-amd64 >&2
-          exit 1
-        fi
-        codesign -s - -f bd-darwin-amd64
-
-    - name: Smoke test embedded Dolt (arm64 native)
-      run: |
-        set -euo pipefail
-        bd="$(pwd)/bd-darwin-arm64"
-        tmpdir="$(mktemp -d)"
-        projdir="$tmpdir/smoketest"
-        mkdir -p "$projdir"
-        cd "$projdir"
-        git init -b main
-        git config user.name "CI"
-        git config user.email "ci@test"
-        git commit --allow-empty -m "init"
-        "$bd" init --prefix smoketest
-        "$bd" create "smoke test" --type task
-        "$bd" list | grep -q "smoke test"
-        if pgrep -f "dolt sql-server" >/dev/null 2>&1; then
-          echo "ERROR: unexpected dolt sql-server process running" >&2
-          exit 1
-        fi
-        echo "OK: embedded dolt smoke test passed"
+        version="${{ steps.version.outputs.version }}"
+        # Only the SDK's library and framework stubs are used; zig supplies
+        # the macOS libc headers (mixing in the SDK's headers breaks clang).
+        sdkflags="-L$MACOS_SDK/usr/lib -F$MACOS_SDK/System/Library/Frameworks"
+        for pair in arm64:aarch64 amd64:x86_64; do
+          arch="${pair%%:*}"; target="${pair##*:}-macos.11.0"
+          CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" \
+          CC="$ZIG cc -target $target $sdkflags" \
+          CXX="$ZIG c++ -target $target $sdkflags" \
+          go build -trimpath -tags "gms_pure_go netgo" \
+            -ldflags "-s -w -X main.Version=$version -X main.Build=$(git rev-parse --short HEAD) -X main.Commit=$(git rev-parse HEAD) -X main.Branch=$(git branch --show-current)" \
+            -o "bd-darwin-$arch" ./cmd/bd
+          go version -m "bd-darwin-$arch" | grep -q 'CGO_ENABLED=1' \
+            || { echo "ERROR: bd-darwin-$arch was not built with CGO" >&2; exit 1; }
+          if grep -aqiE 'libicu[a-z0-9.]*\.dylib' "bd-darwin-$arch"; then
+            echo "ERROR: bd-darwin-$arch has unexpected ICU runtime dependency" >&2
+            exit 1
+          fi
+          "$RCODESIGN" sign "bd-darwin-$arch"
+          "$RCODESIGN" print-signature-info "bd-darwin-$arch" | grep -q macho_signature_start_offset
+        done
 
     - name: Package macOS archives
       run: |
